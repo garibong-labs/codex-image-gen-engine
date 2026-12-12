@@ -385,16 +385,22 @@ def resize_and_convert_image(
     max_size: int | None = None,
     jpeg_quality: int | None = None,
     flatten_to_jpeg: bool = False,
+    *,
+    fit_size: tuple[int, int] | None = None,
 ) -> bool:
     try:
-        from PIL import Image
+        from PIL import Image, ImageOps
     except Exception:
         return False
 
     changed = False
-    original = Image.open(image_path)
-    original_format = original.format
-    image = original.copy()
+    with Image.open(image_path) as original:
+        original_format = original.format
+        image = original.copy()
+
+    if fit_size is not None and image.size != fit_size:
+        image = ImageOps.fit(image, fit_size, method=Image.LANCZOS)
+        changed = True
 
     target_width = None
     if max_size:
@@ -439,6 +445,41 @@ def resize_and_convert_image(
 
 
 AUTHORIZED_IMAGE_MODELS = {"openai/gpt-image-2.6-flare", "openai/gpt-image-2.6-sunburst"}
+MAX_GEOMETRY_EDGE = 4096
+
+
+def parse_geometry_size(value: str) -> tuple[int, int]:
+    if not re.fullmatch(r"[1-9][0-9]{0,3}x[1-9][0-9]{0,3}", value):
+        raise ValueError("image size must be WIDTHxHEIGHT with positive integer dimensions")
+    width, height = map(int, value.split("x"))
+    if max(width, height) > MAX_GEOMETRY_EDGE:
+        raise ValueError(f"image size dimensions must be at most {MAX_GEOMETRY_EDGE}")
+    return width, height
+
+
+def unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate OpenClaw result field: {key}")
+        result[key] = value
+    return result
+
+
+class TrackedStore(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if self.dest in namespace.seen_options:
+            namespace.repeated_options.add(option_string)
+        namespace.seen_options.add(self.dest)
+        setattr(namespace, self.dest, values)
+
+
+class TrackedFlag(TrackedStore):
+    def __init__(self, option_strings, dest, default=False, help=None):
+        super().__init__(option_strings, dest, nargs=0, default=default, help=help)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        super().__call__(parser, namespace, True, option_string)
 
 
 def run_openclaw(args) -> int:
@@ -487,6 +528,19 @@ def run_openclaw(args) -> int:
             raise ValueError("timeout-ms must be positive")
         if args.reference_receipt and not args.reference_image:
             raise ValueError("reference-receipt requires reference-image")
+        fit_value = getattr(args, "fit_size", None)
+        fit_size = None
+        allowed_overrides = ([],)
+        if fit_value is not None:
+            requested_width, requested_height = parse_geometry_size(args.size)
+            fit_size = parse_geometry_size(fit_value)
+            target_width, target_height = fit_size
+            if target_width > requested_width or target_height > requested_height:
+                raise ValueError("fit-size must fit within the requested size")
+            if ((args.max_width is not None and args.max_width < target_width)
+                or (args.max_size is not None and args.max_size < max(fit_size))):
+                raise ValueError("max-width/max-size cannot undercut fit-size")
+            allowed_overrides = ([], [{"key": "size", "value": args.size}])
         with tempfile.TemporaryDirectory(prefix="openclaw-image-") as temp:
             raw = (Path(temp) / "raw.png").resolve()
             reference = None
@@ -509,27 +563,60 @@ def run_openclaw(args) -> int:
             proc = subprocess.run(cmd, text=True, capture_output=True, timeout=args.timeout_ms / 1000 + 30)
             if proc.returncode:
                 raise ValueError(f"OpenClaw image request failed (exit {proc.returncode})")
-            result = json.loads(proc.stdout)
+            result = json.loads(proc.stdout, object_pairs_hook=unique_json_object if fit_size else None)
             payload["generation"]["result"] = {key: result.get(key) for key in
                 ("provider", "model", "attempts", "ignoredOverrides", "capability", "transport")}
             expected_model = args.image_model.split("/", 1)[1]
             if (result.get("ok") is not True or result.get("provider") != "openai"
                 or result.get("model") != expected_model or result.get("attempts") != []
-                or result.get("ignoredOverrides") != [] or result.get("transport") != "local"
+                or result.get("ignoredOverrides") not in allowed_overrides or result.get("transport") != "local"
                 or result.get("capability") != "image." + operation):
                 raise ValueError("OpenClaw result mismatch, fallback attempt, or ignored override")
             outputs = result.get("outputs")
-            if not isinstance(outputs, list) or len(outputs) != 1 or Path(outputs[0].get("path", "")).resolve() != raw:
+            if not isinstance(outputs, list) or len(outputs) != 1 or not isinstance(outputs[0], dict):
                 raise ValueError("OpenClaw output path/count mismatch")
-            if not raw.is_file() or raw.stat().st_size <= 0 or outputs[0].get("size") != raw.stat().st_size:
+            entry = outputs[0]
+            reported_path = entry.get("path")
+            if (not isinstance(reported_path, str) or not reported_path
+                or (reported_path != str(raw) if fit_size else Path(reported_path).resolve() != raw)):
+                raise ValueError("OpenClaw output path/count mismatch")
+            reported_bytes = entry.get("size")
+            if (not raw.is_file() or raw.stat().st_size <= 0 or reported_bytes != raw.stat().st_size
+                or (fit_size and type(reported_bytes) is not int)):
                 raise ValueError("OpenClaw output missing or size mismatch")
             from PIL import Image
             with Image.open(raw) as image:
                 image.verify()
+            if fit_size:
+                with Image.open(raw) as image:
+                    image.load()
+                    raw_width, raw_height = image.size
+                for reported in (result, entry):
+                    for field, actual in (("width", raw_width), ("height", raw_height)):
+                        if field in reported and (type(reported[field]) is not int or reported[field] != actual):
+                            raise ValueError(f"OpenClaw reported {field} does not match the raw image")
+                aspect_error = abs(raw_width * target_height - raw_height * target_width)
+                if raw_width < target_width or raw_height < target_height or aspect_error > target_width:
+                    raise ValueError("OpenClaw raw image cannot fit the target without upscaling or cropping beyond tolerance")
             payload["generation"]["fallbackProviderUsed"] = False
             raw_sha = hashlib.sha256(raw.read_bytes()).hexdigest()
-            resize_and_convert_image(raw, args.max_width, args.max_size, args.jpeg_quality, args.flatten_to_jpeg)
+            resize_and_convert_image(raw, args.max_width, args.max_size, args.jpeg_quality, args.flatten_to_jpeg,
+                                     fit_size=fit_size)
             shutil.copyfile(raw, output)
+            if fit_size:
+                with Image.open(output) as image:
+                    image.verify()
+                with Image.open(output) as image:
+                    image.load()
+                    if image.size != fit_size:
+                        raise ValueError("saved image does not match fit-size")
+                    if (args.flatten_to_jpeg or args.jpeg_quality is not None) and image.format != "JPEG":
+                        raise ValueError("saved image is not JPEG")
+                    final_width, final_height = image.size
+                payload["generation"]["geometry"] = {
+                    "fitSize": fit_value, "rawSize": f"{raw_width}x{raw_height}",
+                    "outputSize": f"{final_width}x{final_height}",
+                }
             payload.update(status="success", output={"path": str(output), "bytes": output.stat().st_size,
                            "sha256": hashlib.sha256(output.read_bytes()).hexdigest(), "rawSha256": raw_sha},
                            postprocess={"maxWidth": args.max_width, "maxSize": args.max_size,
@@ -551,6 +638,7 @@ def run_openclaw(args) -> int:
         payload["error"] = str(exc)
         payload.pop("output", None)
         payload.pop("postprocess", None)
+        payload["generation"].pop("geometry", None)
         for path in (output, receipt, meta):
             if path:
                 try:
@@ -579,10 +667,15 @@ def main() -> int:
         return 0
 
     parser = argparse.ArgumentParser(description="Generate image via Codex CLI auth-only login")
+    parser.register("action", None, TrackedStore)
+    parser.register("action", "store_true", TrackedFlag)
+    parser.set_defaults(seen_options=set(), repeated_options=set())
     parser.add_argument("--backend", choices=["codex", "openclaw-infer"], default="codex")
     parser.add_argument("--image-model", default=None)
     parser.add_argument("--quality", choices=["low", "medium", "high", "auto"], default="medium")
     parser.add_argument("--size", default="1024x1024")
+    parser.add_argument("--fit-size", metavar="WIDTHxHEIGHT",
+                        help="Require an exact aspect-preserving output size (openclaw-infer only)")
     parser.add_argument("--timeout-ms", type=int, default=1800000)
     parser.add_argument("--reference-image", type=Path)
     parser.add_argument("--reference-receipt", type=Path)
@@ -626,6 +719,12 @@ def main() -> int:
     if args.version:
         print(SCRIPT_VERSION)
         return 0
+
+    if args.fit_size is not None:
+        if args.backend != "openclaw-infer":
+            return fail("fit-size requires openclaw-infer backend")
+        if args.repeated_options:
+            return fail("repeated options are not allowed with fit-size: " + ", ".join(sorted(args.repeated_options)))
 
     if args.backend == "openclaw-infer":
         return run_openclaw(args)

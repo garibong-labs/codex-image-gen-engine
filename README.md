@@ -92,9 +92,20 @@ image tool model. No config mutation is needed.
 JSON is a top-level envelope: `ok`, `capability`, `transport`, `provider`,
 `model`, `attempts` (failed candidates), `outputs` (`path`, `size`, `mimeType`),
 and `ignoredOverrides`. The wrapper rejects unexpected values, any failed
-candidate, ignored overrides, missing bytes, or a path outside its fresh exact
+candidate, missing bytes, or a path outside its fresh exact
 output target. Failed requests remove stale final output and receipt and write
 failure metadata. Unknown backends are rejected by argparse.
+
+Ignored overrides fail by default. With the managed backend, an explicit
+`--fit-size WIDTHxHEIGHT` accepts an empty override list or a single ignored
+`size` entry whose value matches `--size`. For example, `--size 2048x1152
+--fit-size 1280x720` can fit a decoded 1672×941 image to 1280×720. Each
+dimension in the request and fit must be between 1 and 4096, and output caps
+must allow the fit size. The raw image must cover both target dimensions
+and match the target aspect ratio within one source pixel. The wrapper checks
+the saved image dimensions and records `generation.geometry` with `fitSize`,
+`rawSize`, and `outputSize`. It retains the original request, CLI override
+evidence, and pre-conversion SHA-256.
 
 Metadata separates `generation.requested` from `generation.result`. OpenClaw
 can default the reported model to the requested candidate; this is observed CLI

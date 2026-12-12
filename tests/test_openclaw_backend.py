@@ -18,7 +18,7 @@ spec.loader.exec_module(engine)
 
 
 class OpenClawTests(unittest.TestCase):
-    def invoke(self, mode='ok', reference=False, metadata_error=None, partial=False, no_meta=False):
+    def invoke(self, mode='ok', reference=False, metadata_error=None, partial=False, no_meta=False, fit=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             output = root / 'output.jpg'
@@ -34,10 +34,36 @@ class OpenClawTests(unittest.TestCase):
                 max_width=None, max_size=40, jpeg_quality=90, flatten_to_jpeg=True)
             if mode == 'invalid-model':
                 args.image_model = 'google/gemini'
+            raw_size = (80, 60)
+            if fit:
+                args.fit_size = '1024x1024' if reference else '1280x720'
+                args.size = '1024x1024' if reference else '2048x1152'
+                args.max_size = 1280
+                raw_size = (1254, 1254) if reference else (1672, 941)
+            if mode == 'ratio':
+                raw_size = (1536, 1024)
+            if mode == 'small':
+                raw_size = (1279, 720)
+            if mode == 'short':
+                raw_size = (1280, 719)
+            if mode == 'bad-fit':
+                args.fit_size = '01280x720'
+            if mode == 'bad-preset':
+                args.size = '9999x1152'
+            if mode == 'larger-than-request':
+                args.size = '1024x1024'
+            if mode == 'max-width':
+                args.max_width = 1279
+            if mode == 'max-size':
+                args.max_size = 1279
+            raw_bytes = None
+
             def fake(cmd, **kwargs):
+                nonlocal raw_bytes
                 self.assertEqual(['openclaw', 'infer', 'image', 'edit' if reference else 'generate'], cmd[:4])
                 for key, value in [('--agent', 'main'), ('--model', args.image_model), ('--quality', 'medium'),
-                                   ('--timeout-ms', '9000'), ('--prompt', 'exact prompt'), ('--output-format', 'png')]:
+                                   ('--timeout-ms', '9000'), ('--prompt', 'exact prompt'), ('--output-format', 'png'),
+                                   ('--size', args.size)]:
                     self.assertEqual(value, cmd[cmd.index(key) + 1])
                 self.assertTrue(kwargs['capture_output'])
                 if reference:
@@ -48,7 +74,10 @@ class OpenClawTests(unittest.TestCase):
                 self.assertEqual(raw.resolve(), raw)
                 self.assertFalse(raw.exists())
                 if mode != 'missing':
-                    Image.new('RGB', (80, 60), 'red').save(raw)
+                    Image.new('RGB', raw_size, 'red').save(raw)
+                    if mode == 'invalid-image':
+                        raw.write_bytes(b'not an image')
+                    raw_bytes = raw.read_bytes()
                 data = dict(ok=True, provider='openai', model='gpt-image-2.6-sunburst', attempts=[],
                             ignoredOverrides=[], capability='image.edit' if reference else 'image.generate',
                             transport='local', outputs=[dict(path=str(raw), size=raw.stat().st_size if raw.exists() else 10)])
@@ -57,8 +86,34 @@ class OpenClawTests(unittest.TestCase):
                 if mode == 'fallback': data['attempts'] = [{'provider': 'openai', 'model': args.image_model}]
                 if mode == 'ignored': data['ignoredOverrides'] = [{'key': 'quality', 'value': 'medium'}]
                 if mode == 'stale': data['outputs'][0]['path'] = str(output)
+                size_override = {'key': 'size', 'value': args.size}
+                if mode == 'ignored-size' or (fit and mode == 'ok' and not reference):
+                    data['ignoredOverrides'] = [size_override]
+                if mode == 'extra-override':
+                    data['ignoredOverrides'] = [size_override, {'key': 'quality', 'value': 'medium'}]
+                if mode == 'duplicate-override':
+                    data['ignoredOverrides'] = [size_override, size_override]
+                if mode == 'malformed-override':
+                    data['ignoredOverrides'] = [dict(size_override, extra=True)]
+                if mode == 'override-type':
+                    data['ignoredOverrides'] = size_override
+                if mode == 'wrong-override':
+                    data['ignoredOverrides'] = [dict(size_override, value='1280x720')]
+                if mode == 'wrong-capability': data['capability'] = 'image.edit'
+                if mode == 'wrong-transport': data['transport'] = 'gateway'
+                if mode == 'not-ok': data['ok'] = 1
+                if mode == 'wrong-bytes': data['outputs'][0]['size'] += 1
+                if mode == 'duplicate-output': data['outputs'].append(data['outputs'][0])
+                if fit:
+                    data['outputs'][0].update(width=raw_size[0], height=raw_size[1])
+                if mode == 'wrong-width': data['outputs'][0]['width'] += 1
+                if mode == 'width-type': data['outputs'][0]['width'] = str(raw_size[0])
+                if mode == 'wrong-height': data['height'] = raw_size[1] + 1
+                stdout = json.dumps(data)
+                if mode == 'duplicate-field':
+                    stdout = '{"ignoredOverrides":[{"key":"quality","value":"medium"}],' + stdout[1:]
                 return subprocess.CompletedProcess(cmd, 7 if mode == 'failed' else 0,
-                    'bad json' if mode == 'json' else json.dumps(data), '')
+                    'bad json' if mode == 'json' else stdout, '')
             write_text = Path.write_text
             metadata_writes = []
             def persist(path, text, *positional, **kwargs):
@@ -73,9 +128,22 @@ class OpenClawTests(unittest.TestCase):
                         raise metadata_error
                 return write_text(path, text, *positional, **kwargs)
             stdout, stderr = io.StringIO(), io.StringIO()
-            with patch.object(engine.subprocess, 'run', side_effect=fake), patch.object(engine, 'ensure_auth', side_effect=AssertionError('must not read auth')), \
+            def save_final(raw, output):
+                if mode == 'wrong-final-dimensions':
+                    Image.new('RGB', (1280, 721)).save(output)
+                elif mode == 'corrupt-final':
+                    output.write_bytes(b'invalid')
+                else:
+                    return copyfile(raw, output)
+
+            copyfile = engine.shutil.copyfile
+            with patch.object(engine.subprocess, 'run', side_effect=fake) as run, \
+                 patch.object(engine, 'ensure_auth', side_effect=AssertionError('must not read auth')), \
+                 patch.object(engine.shutil, 'copyfile', side_effect=save_final), \
                  patch.object(Path, 'write_text', new=persist), patch.object(engine.sys, 'stdout', stdout), patch.object(engine.sys, 'stderr', stderr):
                 code = engine.run_openclaw(args)
+            if mode in ('bad-fit', 'bad-preset', 'larger-than-request', 'max-width', 'max-size', 'invalid-model'):
+                run.assert_not_called()
             self.assertEqual(original_reference, ref.read_bytes())
             if metadata_error:
                 self.assertNotEqual(0, code)
@@ -97,18 +165,33 @@ class OpenClawTests(unittest.TestCase):
                 self.assertFalse(output.exists())
                 self.assertFalse(args.reference_receipt and args.reference_receipt.exists())
                 self.assertEqual('failed', meta['status'])
+                self.assertNotIn('output', meta)
+                self.assertNotIn('geometry', meta['generation'])
                 return
             self.assertEqual(0, code)
             if not no_meta:
                 self.assertEqual('success', meta['status'])
                 self.assertEqual(args.image_model, meta['generation']['requested']['model'])
+                self.assertEqual(args.size, meta['generation']['requested']['size'])
                 self.assertEqual('gpt-image-2.6-sunburst', meta['generation']['result']['model'])
+                if fit:
+                    self.assertEqual({'fitSize': args.fit_size, 'rawSize': f'{raw_size[0]}x{raw_size[1]}',
+                                      'outputSize': args.fit_size}, meta['generation']['geometry'])
+                    self.assertEqual([] if reference else [{'key': 'size', 'value': args.size}],
+                                     meta['generation']['result']['ignoredOverrides'])
+                    self.assertEqual(hashlib.sha256(raw_bytes).hexdigest(), meta['output']['rawSha256'])
+                    self.assertEqual(hashlib.sha256(output.read_bytes()).hexdigest(), meta['output']['sha256'])
+                else:
+                    self.assertNotIn('geometry', meta['generation'])
             with Image.open(output) as image:
-                self.assertEqual(('JPEG', (40, 30)), (image.format, image.size))
+                expected_size = tuple(map(int, args.fit_size.split('x'))) if fit else (40, 30)
+                self.assertEqual(('JPEG', expected_size), (image.format, image.size))
             if reference:
                 receipt = json.loads(args.reference_receipt.read_text())
                 self.assertEqual(3, receipt['schemaVersion'])
                 self.assertEqual(hashlib.sha256(ref.read_bytes()).hexdigest(), receipt['referenceSha256'])
+                self.assertEqual(len(original_reference), receipt['referenceBytes'])
+                self.assertEqual(str(ref), receipt['referencePath'])
                 self.assertEqual(hashlib.sha256(output.read_bytes()).hexdigest(), receipt['outputSha256'])
 
     def test_generate_and_reference_edit(self):
@@ -132,9 +215,46 @@ class OpenClawTests(unittest.TestCase):
         self.invoke(reference=True, no_meta=True)
 
     def test_fail_closed(self):
-        for mode in ['model', 'provider', 'fallback', 'ignored', 'stale', 'failed', 'missing', 'json', 'invalid-model']:
+        for mode in ['model', 'provider', 'fallback', 'ignored', 'ignored-size', 'stale', 'failed', 'missing', 'json', 'invalid-model']:
             with self.subTest(mode=mode):
                 self.invoke(mode, reference=True)
+
+    def test_fit_body_and_reference_edit(self):
+        self.invoke(fit=True)
+        self.invoke(fit=True, reference=True)
+
+    def test_fit_rejects_unverified_results(self):
+        for mode in ('model', 'provider', 'fallback', 'wrong-capability', 'wrong-transport', 'not-ok',
+                     'ignored', 'extra-override', 'duplicate-override', 'malformed-override', 'override-type',
+                     'wrong-override', 'duplicate-field', 'ratio', 'small', 'short', 'wrong-width', 'width-type',
+                     'wrong-height', 'stale', 'missing', 'wrong-bytes', 'duplicate-output', 'invalid-image',
+                     'wrong-final-dimensions', 'corrupt-final'):
+            with self.subTest(mode=mode):
+                self.invoke(mode, fit=True)
+
+    def test_fit_preflight_rejects_bounds(self):
+        for mode in ('bad-fit', 'bad-preset', 'larger-than-request', 'max-width', 'max-size', 'invalid-model'):
+            with self.subTest(mode=mode):
+                self.invoke(mode, fit=True)
+
+    def test_fit_options_reject_legacy_and_duplicates(self):
+        common = [str(Path(engine.__file__)), '--fit-size=1280x720', '-p', 'p', '-f', '/unused']
+        for extra in ([], ['--backend', 'openclaw-infer', '--fit-size', '1280x720'],
+                      ['--backend=openclaw-infer', '--size=2048x1152', '--size', '2048x1152'],
+                      ['--backend=openclaw-infer', '--quality=high', '--quality=medium'],
+                      ['--backend=openclaw-infer', '--flatten-to-jpeg', '--flatten-to-jpeg']):
+            with self.subTest(extra=extra), patch.object(engine.sys, 'argv', common + extra), \
+                 patch.object(engine, 'ensure_auth') as auth, patch.object(engine, 'run_openclaw') as run:
+                self.assertEqual(1, engine.main())
+                auth.assert_not_called()
+                run.assert_not_called()
+
+        legacy = [str(Path(engine.__file__)), '--backend=openclaw-infer', '-p', 'p', '-f', '/unused',
+                  '--size=1536x1024', '--size=1024x1024']
+        with patch.object(engine.sys, 'argv', legacy), patch.object(engine, 'run_openclaw', return_value=0) as run:
+            self.assertEqual(0, engine.main())
+            self.assertIsNone(run.call_args.args[0].fit_size)
+            self.assertEqual('1024x1024', run.call_args.args[0].size)
 
     def test_reference_alias_rejected_before_any_writes(self):
         for destination in ('filename', 'meta_json', 'reference_receipt'):
