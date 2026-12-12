@@ -62,6 +62,8 @@ class OpenClawTests(unittest.TestCase):
                 args.max_width = 1279
             if mode == 'max-size':
                 args.max_size = 1279
+            if mode == 'zero-caps':
+                args.max_width = args.max_size = 0
             if size_warning is None:
                 size_warning = fit and f'{raw_size[0]}x{raw_size[1]}' != args.size
             raw_bytes = None
@@ -293,6 +295,7 @@ class OpenClawTests(unittest.TestCase):
         for raw_size in ((1281, 720), (1280, 721), (1672, 941)):
             with self.subTest(raw_size=raw_size):
                 self.invoke(fit=True, raw_geometry=raw_size)
+                self.invoke(fit=True, raw_geometry=raw_size, requested_size=f'{raw_size[0]}x{raw_size[1]}')
 
     def test_fit_rejects_wide_crop_over_one_pixel(self):
         self.invoke(fit=True, raw_geometry=(1674, 941), expected_code=65)
@@ -301,7 +304,6 @@ class OpenClawTests(unittest.TestCase):
         for raw_size in ((1536, 1024), (1279, 720), (1280, 719), (1280, 722)):
             with self.subTest(raw_size=raw_size):
                 self.invoke(fit=True, raw_geometry=raw_size, expected_code=65)
-        self.invoke(fit=True, raw_geometry=(1536, 1024), requested_size='1536x1024', expected_code=65)
 
     def test_fit_geometry_does_not_mask_contradicted_evidence(self):
         for mode, size_warning in (('ok', False), ('wrong-width', True), ('fallback', True),
@@ -371,6 +373,9 @@ class OpenClawTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.invoke(mode, fit=True, expected_code=66)
 
+    def test_fit_disables_zero_caps(self):
+        self.invoke('zero-caps', fit=True, expected_code=0)
+
     def run_fit_cli(self, output, *options):
         argv = [str(Path(engine.__file__)), '--fit-size=1280x720', '-p', 'p', '-f', str(output),
                 '--image-model=openai/gpt-image-2.6-sunburst', *options]
@@ -383,6 +388,20 @@ class OpenClawTests(unittest.TestCase):
         run.assert_not_called()
         self.assertEqual('', stdout.getvalue())
         return code, stderr.getvalue()
+
+    def test_fit_cli_rejects_incompatible_request_geometry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'output.png'
+            code, _ = self.run_fit_cli(output, '--backend=openclaw-infer', '--size', '1536x1024')
+            self.assertEqual(66, code)
+
+    def test_fit_cli_rejects_negative_caps(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'output.png'
+            for option in ('--max-width', '--max-size'):
+                with self.subTest(option=option):
+                    code, _ = self.run_fit_cli(output, '--backend=openclaw-infer', '--size', '2048x1152', option, '-1')
+                    self.assertEqual(66, code)
 
     def test_fit_cli_duplicate_size_cleans_stale_artifacts(self):
         with tempfile.TemporaryDirectory() as directory:

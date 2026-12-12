@@ -99,15 +99,20 @@ failure metadata. Unknown backends are rejected by argparse.
 #### Opt-in verified fitting
 
 `--fit-size WIDTHxHEIGHT` requires `--backend openclaw-infer`. Each dimension
-in `--size` and `--fit-size` must be between 1 and 4096. The fit must fit within
-the requested dimensions and any output caps. If the decoded raw dimensions
-equal `--size`, `ignoredOverrides` must be empty. If they differ,
+in `--size` and `--fit-size` must be between 1 and 4096. The fit dimensions must
+stay within any enabled output caps. A zero `--max-size` or `--max-width`
+disables that cap.
+
+If the decoded raw dimensions equal `--size`, `ignoredOverrides` must be empty.
+If they differ,
 `ignoredOverrides` must contain exactly one entry with `key` equal to `size`
 and `value` equal to the original `--size` string. Other ignored overrides
 fail the request.
 
-The raw image must cover both fit dimensions without upscaling. Fitting may
-crop at most one source pixel in total along the axis that needs cropping.
+The requested size and the decoded raw image must each cover both fit dimensions
+without upscaling. Fitting may crop at most one source pixel in total along the
+axis that needs cropping. The wrapper checks the requested size before launching
+the CLI.
 For example, `--size 2048x1152 --fit-size 1280x720` can fit a decoded 1672×941
 image to 1280×720 when the size warning matches. The wrapper verifies the
 saved image and records `generation.geometry` with `fitSize`, `rawSize`, and
@@ -133,6 +138,8 @@ are rejected before any artifact changes.
 - **1** means the OpenClaw CLI exited nonzero, timed out, or hit a temporary
   process launch failure (`EAGAIN`), with successful artifact cleanup and any
   enabled failure metadata write.
+  Only `EAGAIN` is retryable at launch because retries can worsen memory or
+  file descriptor exhaustion (`ENOMEM`, `EMFILE`, `ENFILE`).
 
 Argument syntax errors are handled by argparse. The legacy invocation without
 `--fit-size` retains its failure behavior and rejects ignored overrides.

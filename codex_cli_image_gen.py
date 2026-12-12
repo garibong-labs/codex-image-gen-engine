@@ -473,6 +473,15 @@ def parse_geometry_size(value: str) -> tuple[int, int]:
     return width, height
 
 
+def can_fit_geometry(source_size: tuple[int, int], fit_size: tuple[int, int]) -> bool:
+    source_width, source_height = source_size
+    target_width, target_height = fit_size
+    # Divide by the opposite target axis to get pixels cropped from the source.
+    aspect_error = source_width * target_height - source_height * target_width
+    return (source_width >= target_width and source_height >= target_height
+            and -target_width <= aspect_error <= target_height)
+
+
 def unique_json_object(pairs):
     result = {}
     for key, value in pairs:
@@ -572,13 +581,12 @@ def run_openclaw(args) -> int:
         fit_size = None
         size_warning = [{"key": "size", "value": args.size}]
         if fit_value is not None:
-            requested_width, requested_height = parse_geometry_size(args.size)
+            requested_size = parse_geometry_size(args.size)
             fit_size = parse_geometry_size(fit_value)
-            target_width, target_height = fit_size
-            if target_width > requested_width or target_height > requested_height:
-                raise OpenClawContractError("fit-size must fit within the requested size")
-            if ((args.max_width is not None and args.max_width < target_width)
-                or (args.max_size is not None and args.max_size < max(fit_size))):
+            if not can_fit_geometry(requested_size, fit_size):
+                raise OpenClawContractError("requested size cannot fit the target without upscaling or cropping beyond tolerance")
+            if ((args.max_width and args.max_width < fit_size[0])
+                or (args.max_size and args.max_size < max(fit_size))):
                 raise OpenClawContractError("max-width/max-size cannot undercut fit-size")
         with tempfile.TemporaryDirectory(prefix="openclaw-image-") as temp:
             raw = (Path(temp) / "raw.png").resolve()
@@ -650,20 +658,18 @@ def run_openclaw(args) -> int:
                     raise OpenClawContractError("OpenClaw output must be a fresh standalone file at the requested path")
                 if type(reported_bytes) is not int or reported_bytes <= 0 or reported_bytes != raw_stat.st_size:
                     raise OpenClawContractError("OpenClaw output missing or size mismatch")
-                raw_data, (raw_width, raw_height), _ = inspect_fit_image(raw)
+                raw_data, raw_size, _ = inspect_fit_image(raw)
                 if len(raw_data) != reported_bytes:
                     raise OpenClawContractError("OpenClaw output missing or size mismatch")
+                raw_width, raw_height = raw_size
                 for reported in (result, entry):
                     for field, actual in (("width", raw_width), ("height", raw_height)):
                         if field in reported and (type(reported[field]) is not int or reported[field] != actual):
                             raise OpenClawContractError(f"OpenClaw reported {field} does not match the raw image")
-                expected_warning = [] if (raw_width, raw_height) == (requested_width, requested_height) else size_warning
+                expected_warning = [] if raw_size == requested_size else size_warning
                 if result["ignoredOverrides"] != expected_warning:
                     raise OpenClawContractError("OpenClaw ignored size warning contradicts the raw image dimensions")
-                # Divide by the opposite target axis to get pixels cropped from the raw image.
-                aspect_error = raw_width * target_height - raw_height * target_width
-                if (raw_width < target_width or raw_height < target_height
-                    or aspect_error > target_height or aspect_error < -target_width):
+                if not can_fit_geometry(raw_size, fit_size):
                     raise OpenClawGeometryError("OpenClaw raw image cannot fit the target without upscaling or cropping beyond tolerance")
             else:
                 if not raw.is_file() or raw.stat().st_size <= 0 or reported_bytes != raw.stat().st_size:
