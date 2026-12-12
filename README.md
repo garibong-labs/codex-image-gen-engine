@@ -96,16 +96,46 @@ candidate, missing bytes, or a path outside its fresh exact
 output target. Failed requests remove stale final output and receipt and write
 failure metadata. Unknown backends are rejected by argparse.
 
-Ignored overrides fail by default. With the managed backend, an explicit
-`--fit-size WIDTHxHEIGHT` accepts an empty override list or a single ignored
-`size` entry whose value matches `--size`. For example, `--size 2048x1152
---fit-size 1280x720` can fit a decoded 1672×941 image to 1280×720. Each
-dimension in the request and fit must be between 1 and 4096, and output caps
-must allow the fit size. The raw image must cover both target dimensions
-and match the target aspect ratio within one source pixel. The wrapper checks
-the saved image dimensions and records `generation.geometry` with `fitSize`,
-`rawSize`, and `outputSize`. It retains the original request, CLI override
-evidence, and pre-conversion SHA-256.
+#### Opt-in verified fitting
+
+`--fit-size WIDTHxHEIGHT` requires `--backend openclaw-infer`. Each dimension
+in `--size` and `--fit-size` must be between 1 and 4096. The fit must fit within
+the requested dimensions and any output caps. If the decoded raw dimensions
+equal `--size`, `ignoredOverrides` must be empty. If they differ,
+`ignoredOverrides` must contain exactly one entry with `key` equal to `size`
+and `value` equal to the original `--size` string. Other ignored overrides
+fail the request.
+
+The raw image must cover both fit dimensions without upscaling. Fitting may
+crop at most one source pixel in total along the axis that needs cropping.
+For example, `--size 2048x1152 --fit-size 1280x720` can fit a decoded 1672×941
+image to 1280×720 when the size warning matches. The wrapper verifies the
+saved image and records `generation.geometry` with `fitSize`, `rawSize`, and
+`outputSize`, together with the original request, CLI override evidence, and
+pre-conversion SHA-256.
+
+Repeated options fail before provider execution. For an unambiguous managed
+invocation, the wrapper checks for path aliases, removes stale output and
+receipt, and replaces stale metadata with failure evidence when metadata is
+enabled. Conflicting backend, path, or metadata selectors and overlapping paths
+are rejected before any artifact changes.
+
+- **65** means a decoded image with verified matching evidence was too small
+  or required too much cropping, and artifact cleanup and any enabled failure
+  metadata write succeeded. A caller may make a bounded retry with the same
+  request.
+- **66** means a deterministic preflight or evidence rejection, such as
+  incompatible options, fallback, contradictory warnings, missing or corrupt
+  successful output, invalid saved-image proof, or a missing CLI binary. Local
+  artifact failures also return 66, including path permissions, file copying,
+  cleanup, and writing success or failure metadata or a receipt. The caller
+  should stop.
+- **1** means the OpenClaw CLI exited nonzero, timed out, or hit a temporary
+  process launch failure (`EAGAIN`), with successful artifact cleanup and any
+  enabled failure metadata write.
+
+Argument syntax errors are handled by argparse. The legacy invocation without
+`--fit-size` retains its failure behavior and rejects ignored overrides.
 
 Metadata separates `generation.requested` from `generation.result`. OpenClaw
 can default the reported model to the requested candidate; this is observed CLI
